@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT, model_configs
 
-BACKENDS = ('c4', 'c8', 'bf16', 'flashinfer_c4')
+BACKENDS = ('c8', 'flashinfer_c4')
 
 
 def get_cases(scope='full', kind='all', case_set='document'):

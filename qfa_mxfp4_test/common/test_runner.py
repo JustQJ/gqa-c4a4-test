@@ -56,7 +56,7 @@ def _provenance(package, device_id):
                 torch=str(torch.__version__), torch_npu=str(getattr(sys.modules.get('torch_npu'), '__version__', 'unknown')))
 
 
-def execute_test(params, mode, cdir=None, *, package='cann_ops_transformer', device_id=0, reference_threads=1,
+def execute_test(params, mode, cdir=None, *, package='flashinfer', device_id=0, reference_threads=1,
                  triton_reference=False, fp64_reference=False, original_c4_cache=None, npu_mode='eager'):
     p = apply_params(params)
     mode = set(mode)
@@ -134,8 +134,9 @@ def execute_test(params, mode, cdir=None, *, package='cann_ops_transformer', dev
                   passed=result[0] == 'Pass' and (lse_result is None or lse_result[0] == 'Pass'))
     if original_c4_cache is not None:
         original = golden_cache._load(kernel_name, 'npu_output', p, input_id, original_c4_cache)
-        if not (original.get('producer') or {}).get('package', '').startswith('cann_ops_transformer'):
-            raise ValueError('The baseline cache must come from the original C4 operator package')
+        producer = (original.get('producer') or {}).get('package', '')
+        if producer != 'flashinfer' and not producer.startswith('cann_ops_transformer'):
+            raise ValueError('Expected a C4 operator baseline in the reference cache')
         baseline = tuple(original['payload'])
         base_result, base_lse = compare_outputs(baseline, actual, p)
         report.update(original_c4_producer=original['producer'], original_c4_attention=base_result,

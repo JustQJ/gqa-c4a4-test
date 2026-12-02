@@ -12,7 +12,7 @@
 
 """One CPU packed input, materialized for only one NPU backend at a time."""
 import hashlib
-from ..quant_flash_attn_paramset_perf_rdv import sequence_lengths
+from ..quant_flash_attn_paramset_perf_rdv import BACKENDS, sequence_lengths
 from ..quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT, paged_kv_pool_size
 
 
@@ -41,42 +41,36 @@ def generate_inputs(case):
 def prepare_inputs(source, case, backend, device):
     import torch
     from .operator_api import to_npu_nd
-    from .perf_convert import convert_payload
-    from .quant_flash_attn_golden import convert_paged_kv
+    from .perf_convert import expand_fp4_to_fp8
+    from .quant_flash_attn_golden import convert_bbnd_tensor
     b, q, kv, d, h, hk, page = (case[k] for k in ('B', 'Q', 'KV', 'D', 'N_q', 'N_kv', 'page'))
     cu, used_q, kv_lengths = sequence_lengths(case)
     flashinfer_c4 = backend == 'flashinfer_c4'
+    if backend not in BACKENDS:
+        raise ValueError(f'Unsupported performance backend: {backend}')
+    layout = case.get('layout_kv', DEFAULT_KV_LAYOUT)
+    # Layout conversion before upload avoids a second full KV pool on the NPU.
+    # A 32-byte FP8 NZ block contains 16 packed FP4 bytes before expansion.
     tensors = []
     for index, raw in enumerate(source['raw']):
-        packed = raw if flashinfer_c4 else raw.to(device)
-        if flashinfer_c4:
-            value = packed
-        elif backend == 'c4':
-            value = packed.view(torch.float4_e2m1fn_x2)
-        else:
-            value = convert_payload(packed, backend, 0.25 if index == 2 else 0.0625)
-        tensors.append(value)
-        del packed, value
+        if index:
+            raw = convert_bbnd_tensor(raw, layout, 'payload', payload_block_bytes=32 if flashinfer_c4 else 16)
+        tensors.append(raw if flashinfer_c4 else expand_fp4_to_fp8(to_npu_nd(raw, device)))
     result = dict(q=tensors[0], k=tensors[1], v=tensors[2],
                   table=source['table'].to(device),
                   cu=torch.tensor(cu, dtype=torch.int32, device=device),
                   used_kv=torch.tensor(kv_lengths, dtype=torch.int32, device=device),
                   used_q=torch.tensor(used_q, dtype=torch.int32, device=device) if used_q is not None else None,
                   mask=torch.triu(torch.ones((2048, 2048), dtype=torch.int8), 1).to(device) if case['mask_mode'] == 3 else None)
-    if backend == 'bf16':
-        result['k'] = result['k'].reshape(-1, page, hk*d)
-        result['v'] = result['v'].reshape(-1, page, hk*d)
-    else:
-        qshape = (cu[-1], h, d//64, 2) if case['q_scale_layout'] == 'TND' else (hk, cu[-1], h//hk, d//64, 2)
-        pages = source['raw'][1].shape[0]
-        for name, shape, code in (
-            ('qs', qshape, 123), ('ks', (pages, page, hk, d//64, 2), 123),
-            ('vs', (pages, page//64, hk, d, 2), 125)):
-            raw_scale = torch.full(shape, code, dtype=torch.uint8, device='cpu' if flashinfer_c4 else device)
-            result[name] = raw_scale if flashinfer_c4 else raw_scale.view(torch.float8_e8m0fnu)
-        layout = case.get('layout_kv', DEFAULT_KV_LAYOUT)
-        result['k'], result['v'], result['ks'], result['vs'] = convert_paged_kv(
-            result['k'], result['v'], result['ks'], result['vs'], layout)
+    qshape = (cu[-1], h, d//64, 2) if case['q_scale_layout'] == 'TND' else (hk, cu[-1], h//hk, d//64, 2)
+    pages = source['raw'][1].shape[0]
+    for name, shape, code in (
+        ('qs', qshape, 123), ('ks', (pages, page, hk, d//64, 2), 123),
+        ('vs', (pages, page//64, hk, d, 2), 125)):
+        raw_scale = torch.full(shape, code, dtype=torch.uint8, device='cpu' if flashinfer_c4 else device)
+        if name in ('ks', 'vs'):
+            raw_scale = convert_bbnd_tensor(raw_scale, layout, 'k_scale' if name == 'ks' else 'v_scale')
+        result[name] = raw_scale if flashinfer_c4 else raw_scale.view(torch.float8_e8m0fnu)
     if flashinfer_c4:
         for name in ('q', 'k', 'v'):
             result[name] = to_npu_nd(result[name], device).view(torch.float4_e2m1fn_x2)

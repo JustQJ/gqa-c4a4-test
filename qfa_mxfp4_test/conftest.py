@@ -13,6 +13,8 @@
 """Accuracy options and dependency-free case collection."""
 import os
 import pytest
+from .common.operator_api import OPS_C8_PACKAGE
+from .quant_flash_attn_paramset_perf_rdv import BACKENDS
 from .quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT, KV_LAYOUTS, P_QUANT_SCHEMES, resolve_quantization
 
 _VALID_MODES = {'gen', 'cpu', 'npu', 'compare'}
@@ -31,8 +33,8 @@ def pytest_addoption(parser):
     group = parser.getgroup('qfa_mxfp4 accuracy')
     group.addoption('--golden-mode', default='all', help='all or comma-separated gen,cpu,npu,compare')
     group.addoption('--cache-dir', default=None, help='Input and reference .pt cache directory')
-    group.addoption('--original-c4-cache-dir', default=None,
-                    help='Read original inputs, CPU golden and C4 output for paired accuracy comparison')
+    group.addoption('--reference-c4-cache-dir', '--original-c4-cache-dir', dest='reference_c4_cache_dir', default=None,
+                    help='Read the reference inputs, CPU golden and eager C4 output for paired accuracy comparison')
     group.addoption('--kv-layout', '--kv_layout', choices=KV_LAYOUTS, default=DEFAULT_KV_LAYOUT,
                     help='Paged KV layout used by the QFA kernel under test')
     group.addoption('--scope', choices=('full', 'small'), default='full')
@@ -47,8 +49,8 @@ def pytest_addoption(parser):
     group.addoption('--triton-reference', action='store_true', help='Also compare against the metadata-based Triton reference')
     group.addoption('--fp64-reference', action='store_true', help='After precision passes, measure the gap to unquantized-P FP64')
     group.addoption('--device-id', type=int, default=0)
-    group.addoption('--package', default=os.environ.get('QFA_PACKAGE', 'cann_ops_transformer'),
-                    help='Original registration package, or flashinfer to test its C4 public API')
+    group.addoption('--package', default=None,
+                    help='Operator package (accuracy defaults to flashinfer, C8 uses the ops-transformer build)')
     group.addoption('--reference-threads', type=int, default=1)
     group.addoption('--npu-mode', choices=('eager', 'graph'), default='eager',
                     help='Run FlashInfer accuracy with eager or verified ACLGraph replay')
@@ -57,7 +59,7 @@ def pytest_addoption(parser):
     perf.addoption('--perf-case-set', choices=('document', 'mxfp8', 'bench16k', 'qwen3_8b', 'qwen3_8b_page256'), default='document',
                    help='Document small/full scope; MXFP8, bench16k and Qwen3-8B cases ignore scope')
     perf.addoption('--perf-kind', choices=('all', 'prefill', 'decode', 'mixed'), default='all')
-    perf.addoption('--perf-backends', default='c4,c8,bf16')
+    perf.addoption('--perf-backends', default=','.join(BACKENDS))
     perf.addoption('--perf-mode', choices=('graph', 'eager', 'msprof'), default='graph')
     perf.addoption('--perf-warmup', type=int, default=3)
     perf.addoption('--perf-rounds', type=int, default=5)
@@ -139,10 +141,11 @@ def execution_options(request):
     if threads < 1 or device < 0:
         raise pytest.UsageError('reference-threads must be positive; device-id must be nonnegative')
     package, npu_mode = (request.config.getoption(option) for option in ('--package', '--npu-mode'))
+    package = package or os.environ.get('QFA_PACKAGE', 'flashinfer')
     if npu_mode == 'graph' and package != 'flashinfer':
         raise pytest.UsageError('Accuracy ACLGraph replay uses --package flashinfer')
     return dict(package=package, device_id=device, reference_threads=threads, npu_mode=npu_mode,
-                original_c4_cache=request.config.getoption('--original-c4-cache-dir'),
+                original_c4_cache=request.config.getoption('reference_c4_cache_dir'),
                 triton_reference=request.config.getoption('--triton-reference'),
                 fp64_reference=request.config.getoption('--fp64-reference'))
 
@@ -150,15 +153,23 @@ def execution_options(request):
 @pytest.fixture(scope='session')
 def perf_options(request):
     from pathlib import Path
-    from .quant_flash_attn_paramset_perf_rdv import BACKENDS
     config = request.config
     backends = config.getoption('--perf-backends').split(',')
     if not backends or len(set(backends)) != len(backends) or any(b not in BACKENDS for b in backends):
-        raise pytest.UsageError('perf-backends must select unique c4,c8,bf16,flashinfer_c4 backends')
+        raise pytest.UsageError(f"Select unique performance backends from {BACKENDS}")
+    package = config.getoption('--package')
+    if 'c8' in backends:
+        if package not in (None, OPS_C8_PACKAGE):
+            raise pytest.UsageError(f'C8 requires --package {OPS_C8_PACKAGE}')
+        package = OPS_C8_PACKAGE
+    else:
+        if package not in (None, 'flashinfer'):
+            raise pytest.UsageError('flashinfer_c4 requires --package flashinfer')
+        package = 'flashinfer'
     values = {name: config.getoption('--perf-'+name) for name in ('warmup', 'rounds', 'repeats')}
     if min(values.values()) <= 0 or config.getoption('--device-id') < 0:
         raise pytest.UsageError('Performance counts must be positive; device-id must be nonnegative')
     return dict(values, backends=backends, mode=config.getoption('--perf-mode'),
                 case_set=config.getoption('--perf-case-set'),
                 output_dir=str(Path(config.getoption('--perf-output')).resolve()),
-                package=config.getoption('--package'), device_id=config.getoption('--device-id'))
+                package=package or 'flashinfer', device_id=config.getoption('--device-id'))

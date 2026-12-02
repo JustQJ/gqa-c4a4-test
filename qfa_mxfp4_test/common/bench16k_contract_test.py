@@ -141,10 +141,10 @@ class Bench16kContractTests(unittest.TestCase):
     def record(self, case):
         return dict(case=case, case_fingerprint=case_fingerprint(case),
                     options=dict(device_id=7, warmup=3, rounds=5, repeats=20,
-                                 backends=['c4', 'c8'], case_set='bench16k'),
+                                 backends=['flashinfer_c4', 'c8'], case_set='bench16k'),
                     environment=dict(opapi=[]), metric='graph_replay_us', measurement_scope='attention_only',
                     status='passed', backends={backend: dict(median_us=value, samples_us=[value]*5, spread_pct=0)
-                                              for backend, value in [('c4', 10.), ('c8', 20.)]})
+                                              for backend, value in [('flashinfer_c4', 10.), ('c8', 20.)]})
 
     def test_report_keeps_capacity_and_groups(self):
         report = perf_report.summarize([self.record(case) for case in bench.get_performance_cases()])

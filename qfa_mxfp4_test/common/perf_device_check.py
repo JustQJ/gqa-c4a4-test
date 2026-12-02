@@ -10,7 +10,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Device preflight for basic C4/C8/BF16 and migrated MXFP8 C4/C8 cases."""
+"""Device preflight for basic C4/C8 and migrated MXFP8 C4/C8 cases."""
 import argparse
 import gc
 import importlib
@@ -18,8 +18,9 @@ import itertools
 import json
 from pathlib import Path
 
+from .operator_api import OPS_C8_PACKAGE
 from ..quant_flash_attn_paramset_common import normalize_params
-from ..quant_flash_attn_paramset_perf_rdv import get_cases, sequence_lengths
+from ..quant_flash_attn_paramset_perf_rdv import BACKENDS, get_cases, sequence_lengths
 
 
 def get_check_cases(case_set='basic'):
@@ -55,16 +56,13 @@ def reference_params(case):
 
 def check_fp4_codes(device):
     import torch
-    from .perf_convert import convert_payload
+    from .perf_convert import expand_fp4_to_fp8
 
     # Cover all 16 E2M1 codes across the packed nibble positions, including signed zero.
     codes = torch.arange(16, dtype=torch.uint8)
     raw = (codes[::2] | (codes[1::2] << 4)).to(device)
     expected8 = torch.tensor([0,48,56,60,64,68,72,76,128,176,184,188,192,196,200,204], dtype=torch.uint8)
-    assert torch.equal(convert_payload(raw, 'c8', 1.).view(torch.uint8).cpu(), expected8)
-    values = torch.tensor([0.,.5,1.,1.5,2.,3.,4.,6.,-0.,-.5,-1.,-1.5,-2.,-3.,-4.,-6.])
-    for scale in (.0625, .25):
-        assert torch.equal(convert_payload(raw, 'bf16', scale).cpu().float(), values*scale)
+    assert torch.equal(expand_fp4_to_fp8(raw).view(torch.uint8).cpu(), expected8)
 
 
 def check_references(group, case, device):
@@ -72,15 +70,14 @@ def check_references(group, case, device):
     from .perf_inputs import generate_inputs, prepare_inputs
     from .perf_runner import prepare_call
     from .cpu_mxfp4_golden_kernel import cpu_mxfp4_golden_kernel
-    from .quant_flash_attn_golden import decode_inputs
 
     source = generate_inputs(case)
     if group == 'mxfp8':
         assert source['raw'][0].shape[0] == 21
         assert source['raw'][1].shape[0] == 6
         assert source['table'].tolist()[0][1:] == [-1,-1]
-    data = prepare_inputs(source, case, 'c4', device)
-    call, metadata = prepare_call(data, case, 'c4')
+    data = prepare_inputs(source, case, 'flashinfer_c4', device)
+    call, metadata = prepare_call(data, case, 'flashinfer_c4')
     actual_c4 = call()[0].cpu()
     metadata_cpu = metadata.cpu().reshape(-1).tolist()
     cpu_data = dict(q_fp4=source['raw'][0], k_fp4=source['raw'][1], v_fp4=source['raw'][2],
@@ -94,33 +91,16 @@ def check_references(group, case, device):
     assert torch.allclose(actual_c4.float(), reference_c4.float(), atol=1e-4, rtol=.0078125), case['name']
     report = dict(case=case['name'], group=group, c4_reference=True,
                   c4_reference_max_abs=float((actual_c4.float()-reference_c4.float()).abs().max()))
-    if group == 'basic':
-        q, kv, d = case['Q'], case['KV'], case['D']
-        query, keys, vals = decode_inputs(cpu_data, params)
-        reference_bf = torch.empty_like(query)
-        for bi in range(case['B']):
-            for hi in range(case['N_q']):
-                scores = query[bi*q:(bi+1)*q,hi] @ keys[bi][:,0].T * d**-.5
-                scores.masked_fill_(torch.arange(kv)[None,:] > torch.arange(q)[:,None]+kv-q, -float('inf'))
-                reference_bf[bi*q:(bi+1)*q,hi] = scores.softmax(-1) @ vals[bi][:,0]
-        data = prepare_inputs(source, case, 'bf16', device)
-        call, _ = prepare_call(data, case, 'bf16')
-        actual_bf = call()[0].cpu().float()
-        assert torch.allclose(actual_bf, reference_bf, atol=1e-3, rtol=.01), case['name']
-        report['bf16_max_abs'] = float((actual_bf-reference_bf).abs().max())
-        del call, data
-    gc.collect()
-    torch.npu.empty_cache()
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--package', required=True)
+    parser.add_argument('--package', default=OPS_C8_PACKAGE, choices=(OPS_C8_PACKAGE,))
     parser.add_argument('--device-id', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--case-set', choices=('basic', 'mxfp8', 'all'), default='basic',
-                        help='basic: 4 C4/C8/BF16 cases; mxfp8: 8 C4/C8 cases; all: both')
+                        help='basic: 4 C4/C8 cases; mxfp8: 8 C4/C8 cases; all: both')
     args = parser.parse_args()
     import torch
     import torch_npu  # noqa: F401
@@ -136,14 +116,12 @@ def main():
     reports = []
     for group, case in get_check_cases(args.case_set):
         report = check_references(group, case, device)
-        backends = ['c4', 'c8', 'bf16'] if group == 'basic' else ['c4', 'c8']
+        backends = list(BACKENDS)
         options = dict(package=args.package, device_id=args.device_id, output_dir=str(args.output/'latency'),
                        backends=backends, mode='graph', warmup=3, rounds=2, repeats=3,
                        case_set='document' if group == 'basic' else 'mxfp8')
         execute_performance(case, options)
         report['graph_backends'] = backends
-        if group == 'basic':
-            report['graph_three_backends'] = True
         reports.append(report)
     args.output.mkdir(parents=True, exist_ok=True)
     summary = dict(case_set=args.case_set, fp4_codes=16 if check_codes else 0, cases=reports)

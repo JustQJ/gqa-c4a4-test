@@ -16,14 +16,23 @@ import csv
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 
 from ..quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT, KV_LAYOUTS
 from ..quant_flash_attn_paramset_perf_rdv import BACKENDS
 
 
-RATIOS = (('c8', 'c4'), ('bf16', 'c4'), ('bf16', 'c8'),
-          ('c4', 'flashinfer_c4'), ('c8', 'flashinfer_c4'))
+def operator_libraries(record):
+    libraries = {(lib['path'], lib['sha256']) for lib in record['environment']['opapi']}
+    loaded = {p for p in record.get('loaded_operator_libraries', ()) if not p.startswith('/proc/')}
+    identities = libraries.copy()
+    for path, digest in libraries:
+        # Older records may include a FlashInfer package directory opened by fd.
+        alias = re.fullmatch(r'/proc/(?:self|[0-9]+)/fd/[0-9]+(/packages/vendors/.+)', path)
+        if alias and any(real.endswith(alias[1]) and (real, digest) in libraries for real in loaded):
+            identities.discard((path, digest))
+    return tuple(sorted(identities))
 
 
 def summarize(records):
@@ -38,15 +47,20 @@ def summarize(records):
         seen.add(key)
         # Operator imports can reorder or repeat vendor search paths after the
         # first call. The files and their content hashes define identity.
-        libraries = tuple(sorted({(lib['path'], lib['sha256']) for lib in record['environment']['opapi']}))
-        contracts.add((record['metric'], record['measurement_scope'], options['warmup'],
+        libraries = operator_libraries(record)
+        c8_package = record['environment'].get('package') if 'c8' in record['backends'] else None
+        # Historical records may also contain other operators. Use only explicitly named measurements.
+        required = tuple(b for b in options.get('backends', BACKENDS) if b in BACKENDS)
+        if not required:
+            raise ValueError(f"No supported performance backends for {case['name']}")
+        contracts.add((c8_package, record['metric'], record['measurement_scope'], options['warmup'],
                        options['rounds'], options['repeats'], case['quant_schema'],
-                       tuple(options.get('backends', ('c4', 'c8', 'bf16'))),
+                       required,
                        options.get('case_set', 'document'), layout,
                        case.get('kv_cache_num_blocks'),
                        libraries))
         row = {k: case[k] for k in ('name', 'model', 'tp', 'kind', 'B', 'Q', 'KV', 'D', 'N_q', 'N_kv', 'q_scale_layout', 'quant_schema')}
-        row.update(device=options['device_id'], status=record['status'], metric=record['metric'])
+        row.update(c8_package=c8_package, device=options['device_id'], status=record['status'], metric=record['metric'])
         row.update(page=case['page'], mask_mode=case['mask_mode'], enable_lse=case['enable_lse'],
                    c8_p_scale=case.get('c8_p_scale', 448.), source_case_id=case.get('source_case_id'),
                    case_fingerprint=record.get('case_fingerprint'), layout_kv=layout,
@@ -55,7 +69,6 @@ def summarize(records):
         row.update(case_set=options.get('case_set', 'document'),
                    kv_cache_num_blocks=case.get('kv_cache_num_blocks'),
                    logical_kv_cache_shape=json.dumps(case.get('logical_kv_cache_shape')))
-        required = options.get('backends', ('c4', 'c8', 'bf16'))
         for backend in BACKENDS:
             result = record['backends'].get(backend, {})
             if result:
@@ -69,9 +82,9 @@ def summarize(records):
         valid = record['status'] == 'passed' and all(isinstance(row[b+'_us'], (int, float)) and
             math.isfinite(row[b+'_us']) and row[b+'_us'] > 0 for b in required)
         row['complete'] = valid
-        for numerator, denominator in RATIOS:
-            row[numerator+'_over_'+denominator] = row[numerator+'_us']/row[denominator+'_us'] \
-                if valid and numerator in required and denominator in required else None
+        row['c8_over_flashinfer_c4'] = (
+            row['c8_us'] / row['flashinfer_c4_us'] if valid and set(required) == set(BACKENDS) else None
+        )
         rows.append(row)
     if len(contracts) > 1:
         raise ValueError('Mixed timing contracts or operator libraries cannot share a comparison report')
@@ -81,14 +94,11 @@ def summarize(records):
         if not selected:
             continue
         groups[kind] = dict(count=len(selected))
-        for numerator, denominator in RATIOS:
-            ratio = numerator + '_over_' + denominator
-            values = [r[ratio] for r in selected if r[ratio] is not None]
-            if not values:
-                continue
-            groups[kind][ratio] = dict(geomean=math.exp(statistics.mean(math.log(v) for v in values)),
-                                       median=statistics.median(values), min=min(values), max=max(values),
-                                       faster=sum(v > 1 for v in values))
+        values = [r['c8_over_flashinfer_c4'] for r in selected if r['c8_over_flashinfer_c4'] is not None]
+        if values:
+            groups[kind]['c8_over_flashinfer_c4'] = dict(
+                geomean=math.exp(statistics.mean(math.log(v) for v in values)),
+                median=statistics.median(values), min=min(values), max=max(values), faster=sum(v > 1 for v in values))
     return dict(total=len(rows), complete=sum(r['complete'] for r in rows), groups=groups, rows=rows)
 
 

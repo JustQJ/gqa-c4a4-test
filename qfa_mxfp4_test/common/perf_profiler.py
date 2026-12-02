@@ -14,6 +14,8 @@ import statistics
 import subprocess
 import sys
 
+from ..quant_flash_attn_paramset_perf_rdv import BACKENDS
+
 
 def parse_tasks(directory):
     paths = sorted(Path(directory).rglob('op_summary_*.csv'))
@@ -50,6 +52,8 @@ def attribute_tasks(records, tasks):
         if record['status'] != 'passed' or record['metric'] not in ('msprof_pending', 'msprof_task_us'):
             raise ValueError('Expected successful dedicated msprof records')
         options = record['options']
+        if not set(options['backends']).issubset(BACKENDS):
+            raise ValueError(f'Unsupported profiled backends: {options["backends"]}')
         warmup, rounds, repeats = (options[k] for k in ('warmup', 'rounds', 'repeats'))
         for backend in options['backends']:
             result = record['backends'][backend]
@@ -115,9 +119,11 @@ def compare_baseline(report, path, threshold):
         if previous is None or previous['metric'] != row['metric'] or \
                 previous.get('case_fingerprint') != row['case_fingerprint']:
             raise ValueError(f"Missing/incompatible baseline for {row['name']}")
-        for backend in ('c4','c8','bf16','flashinfer_c4'):
+        for backend in BACKENDS:
             if row[backend+'_us'] is None:
                 continue
+            if backend == 'c8' and previous.get('c8_package') != row.get('c8_package'):
+                raise ValueError(f"Incompatible C8 operator package for {row['name']}")
             old = previous.get(backend+'_us')
             if not isinstance(old, (int, float)) or old <= 0:
                 raise ValueError(f'Missing baseline backend {backend}')

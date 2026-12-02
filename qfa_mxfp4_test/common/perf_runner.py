@@ -10,7 +10,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Sequential C4/C8/BF16 latency measurement with metadata outside timing."""
+"""Sequential FlashInfer C4 and C8 latency measurement with metadata outside timing."""
 import gc
 import hashlib
 import importlib
@@ -25,31 +25,21 @@ import time
 import traceback
 
 from ..quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT
-from ..quant_flash_attn_paramset_perf_rdv import case_fingerprint, sequence_lengths
+from ..quant_flash_attn_paramset_perf_rdv import BACKENDS, case_fingerprint, sequence_lengths
+from .operator_api import OPS_C8_PACKAGE, load_qfa_ops
 from .perf_inputs import generate_inputs, prepare_inputs
 
 
 def prepare_call(data, case, backend):
     import torch
-    import torch_npu
-    b, q, kv, d, h, hk = (case[k] for k in ('B', 'Q', 'KV', 'D', 'N_q', 'N_kv'))
-    cu, _, kv_lengths = sequence_lengths(case)
+    q, kv, d, h, hk = (case[k] for k in ('Q', 'KV', 'D', 'N_q', 'N_kv'))
     scale = case.get('softmax_scale') or d**-.5
-    if backend == 'bf16':
-        def call():
-            return torch_npu.npu_fused_infer_attention_score_v2(
-                data['q'], data['k'], data['v'], atten_mask=data['mask'],
-                actual_seq_qlen=cu[1:], actual_seq_kvlen=kv_lengths,
-                block_table=data['table'], block_size=case['page'],
-                num_query_heads=h, num_key_value_heads=hk, softmax_scale=scale,
-                input_layout='TND', sparse_mode=case['mask_mode'], return_softmax_lse=case['enable_lse'])
-        return call, None
     if backend == 'flashinfer_c4':
-        from .operator_api import load_qfa_ops
-
         ops = load_qfa_ops('flashinfer')
+    elif backend == 'c8':
+        ops = load_qfa_ops(OPS_C8_PACKAGE)
     else:
-        ops = torch.ops.cann_ops_transformer
+        raise ValueError(f'Unsupported performance backend: {backend}')
     mode = 1 if backend == 'c8' else 5
     common = dict(cu_seqlens_q=data['cu'], seqused_q=data['used_q'], seqused_kv=data['used_kv'],
                   max_seqlen_q=case.get('max_seqlen_q', q), max_seqlen_kv=case.get('max_seqlen_kv', kv),
@@ -58,10 +48,11 @@ def prepare_call(data, case, backend):
                   layout_kv=case.get('layout_kv', DEFAULT_KV_LAYOUT), layout_out='TND')
     metadata = ops.quant_flash_attn_metadata(h, hk, d, mode, **common)
     pscale = torch.tensor([case.get('c8_p_scale', 448.)], dtype=torch.float32, device=data['q'].device) if mode == 1 else None
+    schema_args = {} if backend == 'c8' else {'quant_schema': case['quant_schema']}
     def call(**kwargs):
         return ops.quant_flash_attn(data['q'], data['k'], data['v'], data['qs'], data['ks'], data['vs'],
             mode, metadata=metadata, block_table=data['table'], attn_mask=data['mask'], p_scale=pscale,
-            softmax_scale=scale, return_softmax_lse=case['enable_lse'], quant_schema=case['quant_schema'],
+            softmax_scale=scale, return_softmax_lse=case['enable_lse'], **schema_args,
             **common, **kwargs)
     return call, metadata
 
@@ -75,6 +66,7 @@ def environment(package, backends=()):
     for root in vendor.split(':'):
         candidate = Path(root)/'op_api/lib/libcust_opapi.so'
         if root and candidate.is_file():
+            candidate = candidate.resolve(strict=True)
             libs.append(dict(path=str(candidate), sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()))
     versions = {}
     for name in ('triton', 'triton-ascend', 'pytest'):
@@ -171,10 +163,15 @@ def write_record(path, record):
 
 
 def execute_performance(case, options):
+    backends = options['backends']
+    if not backends or len(set(backends)) != len(backends) or not set(backends).issubset(BACKENDS):
+        raise ValueError(f'Select unique performance backends from {BACKENDS}')
     import torch
     import torch_npu  # noqa: F401
     torch.set_num_threads(1)
     torch.npu.set_device(options['device_id'])
+    if 'c8' in options['backends'] and options['package'] != OPS_C8_PACKAGE:
+        raise ValueError(f'C8 requires the ops-transformer build: --package {OPS_C8_PACKAGE}')
     provenance = environment(options['package'], options['backends'])
     record = dict(case=case, case_fingerprint=case_fingerprint(case), options=options,
                   environment=provenance, measurement_scope='attention_only',
@@ -196,7 +193,7 @@ def execute_performance(case, options):
             gc.collect()
             torch.npu.empty_cache()
             after = torch.npu.memory_allocated()
-            result.update(layout_kv=DEFAULT_KV_LAYOUT if backend == 'bf16' else layout,
+            result.update(layout_kv=layout,
                           allocated_before_bytes=before, allocated_after_release_bytes=after)
             record['backends'][backend] = result
             write_record(path, record)

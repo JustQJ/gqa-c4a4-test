@@ -22,7 +22,6 @@ import hashlib
 import itertools
 import json
 import math
-import os
 from pathlib import Path
 import re
 import shlex
@@ -33,8 +32,9 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from qfa_mxfp4_test.common.operator_api import OPS_C8_PACKAGE, load_qfa_ops
 from qfa_mxfp4_test.quant_flash_attn_paramset_common import DEFAULT_KV_LAYOUT, KV_LAYOUTS
-from qfa_mxfp4_test.quant_flash_attn_paramset_perf_rdv import with_kv_layout
+from qfa_mxfp4_test.quant_flash_attn_paramset_perf_rdv import BACKENDS, with_kv_layout
 
 RANGE_NAME = 'C4A4_PROFILE'
 KERNEL_PREFIX = 'QuantFlashAttn_'
@@ -51,8 +51,8 @@ def arguments(argv=None):
     parser.add_argument('--case', '--case-name', dest='case_names', nargs='+',
                         help='Names in the selected set, e.g. decode_3; use all for the full collection')
     parser.add_argument('--list-cases', action='store_true', help='List names and parameters without NPU access')
-    parser.add_argument('--package', default=os.getenv('QFA_PACKAGE', 'cann_ops_transformer'))
-    parser.add_argument('--backend', choices=('c4', 'c8', 'both'), default='c4')
+    parser.add_argument('--package', default=None, help='Operator package for the selected backend')
+    parser.add_argument('--backend', choices=(*BACKENDS, 'both'), default='flashinfer_c4')
     parser.add_argument('--p-scale', type=float, help='C8 probability scale; defaults to 448 (C8 only)')
     parser.add_argument('--q-lens', type=int, nargs='+')
     parser.add_argument('--kv-lens', type=int, nargs='+')
@@ -92,6 +92,14 @@ def arguments(argv=None):
     parser.add_argument('--worker', action='store_true', help='Run the application without launching msprof')
     parser.add_argument('--dry-run', action='store_true', help='Print configuration/command without Torch or NPU')
     args = parser.parse_args(argv)
+    if args.backend == 'c8':
+        if args.package not in (None, OPS_C8_PACKAGE):
+            parser.error(f'C8 requires --package {OPS_C8_PACKAGE}')
+        args.package = OPS_C8_PACKAGE
+    else:
+        if args.package not in (None, 'flashinfer'):
+            parser.error('flashinfer_c4 requires --package flashinfer')
+        args.package = 'flashinfer'
     if args.list_cases:
         return args
     if args.device is None or args.device < 0:
@@ -135,7 +143,7 @@ def arguments(argv=None):
             args.p_scale = 448.
         if not math.isfinite(args.p_scale) or args.p_scale <= 0:
             parser.error('p-scale must be finite and positive')
-    elif args.backend == 'c4' and args.p_scale is not None:
+    elif args.backend == 'flashinfer_c4' and args.p_scale is not None:
         parser.error('p-scale requires --backend c8')
     if args.p_scale is not None and (not math.isfinite(args.p_scale) or args.p_scale <= 0):
         parser.error('p-scale must be finite and positive')
@@ -155,7 +163,7 @@ def arguments(argv=None):
 
 
 def range_name(backend):
-    return RANGE_NAME if backend == 'c4' else 'C8A8_PROFILE'
+    return RANGE_NAME if backend == 'flashinfer_c4' else 'C8A8_PROFILE'
 
 
 def build_command(args):
@@ -183,7 +191,7 @@ def build_command(args):
                 '--aic-metrics=' + args.app_metrics, *worker]
     marker = [] if args.no_mstx else ['--mstx=true', '--mstx-include=' + range_name(args.backend)]
     return [args.msprof_bin, 'op', '--aic-metrics=' + args.metrics,
-            '--kernel-name=' + KERNEL_PREFIX, *marker,
+            '--kernel-name=' + ('FiQuantFlashAttn_' if args.package == 'flashinfer' else KERNEL_PREFIX), *marker,
             '--warm-up=' + str(args.prof_warmup), '--launch-count=' + str(args.launch_count),
             '--output=' + str(Path(args.output).resolve()), *worker]
 
@@ -193,7 +201,7 @@ def csv_rows(path):
         return list(csv.DictReader(stream))
 
 
-def validate_output(output, metrics):
+def validate_output(output, metrics, kernel_prefix=KERNEL_PREFIX):
     """Reject exit-0 empty collections, unrelated kernels and missing requested products."""
     root = Path(output)
     reports = []
@@ -202,7 +210,7 @@ def validate_output(output, metrics):
             continue
         # Multiple captured launches add the same timestamp to all CSVs in a task directory.
         suffix = basic.name[len('OpBasicInfo'):-len('.csv')]
-        rows = [row for row in csv_rows(basic) if row.get('Op Name', '').startswith(KERNEL_PREFIX)]
+        rows = [row for row in csv_rows(basic) if row.get('Op Name', '').startswith(kernel_prefix)]
         if not rows:
             raise RuntimeError(f'No target kernel rows: {basic}')
         durations = [float(row['Task Duration(us)']) for row in rows]
@@ -290,16 +298,20 @@ def _prepare_manual(args):
     for key in sorted(cpu_data):
         if cpu_data[key] is not None:
             digest.update(memoryview(cpu_data[key].numpy()).cast('B'))
-    data = golden.prepare_npu_inputs(cpu_data, f'npu:{args.device}')
+    fi_c4 = args.backend == 'flashinfer_c4'
+    data = golden.prepare_npu_inputs(cpu_data, f'npu:{args.device}',
+        dict(params, kv_cache_layout=args.kv_layout) if fi_c4 else None, physical_nd=fi_c4)
     del cpu_data
-    quant_mode = 5 if args.backend == 'c4' else 1
+    quant_mode = 5 if args.backend == 'flashinfer_c4' else 1
     q, k, v = (data.pop(key) for key in ('q_fp4', 'k_fp4', 'v_fp4'))
     if args.backend == 'c8':
-        from qfa_mxfp4_test.common.perf_convert import convert_payload
+        from qfa_mxfp4_test.common.perf_convert import expand_fp4_to_fp8
         # Exact E2M1 -> E4M3 expansion; retain the same E8M0 scales and page table.
         # Conversion/JIT and p_scale allocation stay outside the profiled range.
-        q, k, v = (convert_payload(tensor.view(torch.uint8), 'c8', 1.) for tensor in (q, k, v))
-    k, v, ks, vs = golden.convert_paged_kv(k, v, data['dequant_scale_k'], data['v_descale'], args.kv_layout)
+        q, k, v = (expand_fp4_to_fp8(tensor.view(torch.uint8)) for tensor in (q, k, v))
+    ks, vs = data['dequant_scale_k'], data['v_descale']
+    if not fi_c4:
+        k, v, ks, vs = golden.convert_paged_kv(k, v, ks, vs, args.kv_layout)
     payloads = (q, k, v)
     tensors = (*payloads, data['dequant_scale_q'], ks, vs)
     p_scale = (torch.tensor([args.p_scale], dtype=torch.float32, device=q.device)
@@ -311,7 +323,8 @@ def _prepare_manual(args):
                   seqused_kv=data['seqused_kv'], max_seqlen_q=params['max_seqlen_q'],
                   max_seqlen_kv=params['max_seqlen_kv'], mask_mode=args.mask, layout_q='TND',
                   layout_q_descale=args.layout, layout_kv=args.kv_layout, layout_out='TND')
-    ops = torch.ops.cann_ops_transformer
+    ops = load_qfa_ops(args.package)
+    schema_args = {'quant_schema': args.quant_schema} if args.backend == 'flashinfer_c4' else {}
 
     def get_metadata():
         return ops.quant_flash_attn_metadata(args.heads, args.kv_heads, args.d, quant_mode, **common)
@@ -326,7 +339,7 @@ def _prepare_manual(args):
         return ops.quant_flash_attn(
             *tensors, quant_mode, block_table=data['block_table_torch'], metadata=current, attn_mask=mask,
             p_scale=p_scale, softmax_scale=params['softmax_scale'], return_softmax_lse=args.lse,
-            quant_schema=args.quant_schema, **common)
+            **schema_args, **common)
 
     case = dict(name='manual', B=params['B'], N_q=args.heads, N_kv=args.kv_heads, D=args.d,
                 page=args.page, mask_mode=args.mask, q_scale_layout=args.layout,
@@ -363,12 +376,13 @@ def _prepare_named(args):
     case = named_cases(args)[0]
     source = generate_inputs(case)
     sha = source['sha256']
-    data = prepare_inputs(source, case, args.backend, f'npu:{args.device}')
+    backend = args.backend
+    data = prepare_inputs(source, case, backend, f'npu:{args.device}')
     del source
-    call, metadata = prepare_call(data, case, args.backend)
+    call, metadata = prepare_call(data, case, backend)
     if args.include_metadata:
         def call():
-            return prepare_call(data, case, args.backend)[0]()
+            return prepare_call(data, case, backend)[0]()
     shapes = {name: list(tensor.shape) for name, tensor in data.items() if tensor is not None}
     return call, metadata, dict(case=case, input_sha256=sha, input_shapes=shapes,
                                 payload_dtypes=[str(data[key].dtype) for key in ('q', 'k', 'v')],
@@ -483,9 +497,10 @@ def profile_one(args):
     if args.profiler == 'msprof':
         summary = validate_application_output(root, worker)
     else:
-        summary = validate_output(root, args.metrics)
+        prefix = 'FiQuantFlashAttn_' if args.package == 'flashinfer' else KERNEL_PREFIX
+        summary = validate_output(root, args.metrics, prefix)
         summary['capture_scope'] = 'kernel_filter_may_include_application_warmup' if args.no_mstx else 'mstx_range'
-    summary.update(profiler=args.profiler, backend=args.backend, quant_mode=5 if args.backend == 'c4' else 1,
+    summary.update(profiler=args.profiler, backend=args.backend, quant_mode=5 if args.backend == 'flashinfer_c4' else 1,
                    p_scale=args.p_scale, mstx_range=range_name(args.backend),
                    case=worker['case'], case_fingerprint=worker['case_fingerprint'],
                    input_sha256=worker['input_sha256'], input_shapes=worker['input_shapes'],
@@ -510,7 +525,7 @@ def main(argv=None):
             run_worker(args)
         return
     profilers = ('msprof', 'op') if args.profiler == 'both' else (args.profiler,)
-    backends = ('c4', 'c8') if args.backend == 'both' else (args.backend,)
+    backends = ('flashinfer_c4', 'c8') if args.backend == 'both' else (args.backend,)
     cases = args.case_names or [None]
     matrix = len(profilers) * len(backends) * len(cases) > 1
     root = Path(args.output).resolve()
@@ -521,6 +536,8 @@ def main(argv=None):
         leaf = copy.deepcopy(args)
         leaf.case_names = [name] if name else None
         leaf.backend, leaf.profiler = backend, profiler
+        if backend == 'c8':
+            leaf.package = OPS_C8_PACKAGE
         leaf.p_scale = (args.p_scale or 448.) if backend == 'c8' else None
         leaf.output = str(root / (name or 'manual') / backend / profiler) if matrix else args.output
         try:

@@ -149,7 +149,7 @@ def cpu_mxfp4_golden(data, params):
     return out, statistics
 
 
-def convert_bbnd_tensor(tensor, layout, kind):
+def convert_bbnd_tensor(tensor, layout, kind, *, payload_block_bytes=32):
     """Convert fully materialized physical BBND uint8 storage without changing values."""
     if layout == 'PA_BBND':
         return tensor
@@ -165,9 +165,10 @@ def convert_bbnd_tensor(tensor, layout, kind):
     bn, heads = bnbd.shape[:2]
     if kind == 'payload':
         page, row_bytes = bnbd.shape[2:4]
-        if row_bytes % 32:
-            raise ValueError('PA_NZ payload rows must contain whole 32-byte fractals')
-        return bnbd.reshape(bn, heads, page, row_bytes//32, 32).permute(0, 1, 3, 2, 4).contiguous()
+        if row_bytes % payload_block_bytes:
+            raise ValueError('PA_NZ payload rows must contain whole fractals')
+        blocks = bnbd.reshape(bn, heads, page, row_bytes // payload_block_bytes, payload_block_bytes)
+        return blocks.permute(0, 1, 3, 2, 4).contiguous()
     if kind == 'k_scale':
         page, groups, pair = bnbd.shape[2:5]
         if page % 16:
@@ -233,7 +234,7 @@ def prepare_operator_call(ops, data, params):
     return call
 
 
-def npu_mxfp4_fa(data, params, package='cann_ops_transformer', device_id=0, *, npu_mode='eager'):
+def npu_mxfp4_fa(data, params, package='flashinfer', device_id=0, *, npu_mode='eager'):
     import torch_npu  # noqa: F401 -- registers the NPU device and packed dtypes
     from .operator_api import load_qfa_ops
 

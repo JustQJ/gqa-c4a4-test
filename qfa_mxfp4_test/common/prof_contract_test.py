@@ -15,7 +15,7 @@ from ..prof_quant_flash_attn import (DEFAULT_METRICS, arguments, build_command, 
 
 class ProfilingContractTests(unittest.TestCase):
     def test_worker_preserves_case_and_excludes_launcher(self):
-        args = arguments(['--device', '7', '--package', 'custom_qfa', '--metrics', 'Default',
+        args = arguments(['--device', '7', '--package', 'flashinfer', '--metrics', 'Default',
                           '--q-lens', '1', '3', '--kv-lens', '129', '513', '--page', '512',
                           '--layout', 'TND', '--kv-layout', 'PA_BNBD', '--lse',
                           '--include-metadata', '--post-range-check'])
@@ -25,10 +25,10 @@ class ProfilingContractTests(unittest.TestCase):
                     'include_metadata', 'post_range_check', 'warmup', 'repeat', 'quant_schema'):
             self.assertEqual(getattr(worker, key), getattr(args, key))
         self.assertTrue(worker.worker)
-        self.assertIn('--kernel-name=QuantFlashAttn_', command)
+        self.assertIn('--kernel-name=FiQuantFlashAttn_', command)
         self.assertIn('--warm-up=10', command)
         self.assertEqual(worker.repeat, 5)
-        self.assertEqual(worker.backend, 'c4')
+        self.assertEqual(worker.backend, 'flashinfer_c4')
         self.assertIsNone(worker.p_scale)
         self.assertIn('--mstx-include=C4A4_PROFILE', command)
 

@@ -10,7 +10,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Three sequential backends per case, all measured on the same NPU."""
+"""Selected performance backends run sequentially per case, all measured on the same NPU."""
 import pytest
 
 
